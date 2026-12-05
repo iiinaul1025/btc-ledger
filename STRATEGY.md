@@ -47,6 +47,17 @@ another asset's current line, only on its own history):
 - **Late-window exit.** Any open position is sold from step 284, and
   no new entries are taken after step 280, so the bot never holds a
   fresh position into the final liquidation.
+- **Bad-print guard.** Graded candles come from DEX pools, where a
+  thin book can print a zero, negative or wildly off-market price for
+  one bar. A close that is non-positive, or more than 50% away from
+  the last accepted close, is treated as a bad print: it does not
+  move the EMAs, the marks or the history, and cannot trigger a
+  stop-loss or an entry (a pending order still settles at a sane
+  open, as the grader does). If the next bar confirms the new level,
+  it is accepted from there, so a genuine regime change costs at most
+  one bar of delay. Duplicate or out-of-order lines are ignored. On
+  clean data none of this ever triggers, so the backtests above are
+  unaffected.
 - **No portfolio stop.** An earlier version liquidated everything on
   a 1.5% portfolio dip; backtests showed it usually sold at the worst
   moment. Per-position stops are enough.

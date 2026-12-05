@@ -21,6 +21,15 @@
 # line for an asset arrives, any pending order for that asset is filled
 # at that line's open before the decision is made. (btc - reserved is
 # exact at all times, so sizing and acceptance checks stay correct.)
+#
+# Bad-print guard: graded candles come from DEX pools, where a thin
+# book can print a zero, negative or wildly off-market price for one
+# bar. Such a print never moves the EMAs, the marks or the history,
+# cannot trigger a stop-loss or an entry, and cannot crash the bot
+# (division by a zero open/close); a pending order still settles at a
+# sane open, as the grader does. A genuine regime change is accepted
+# from its second bar. Duplicate/out-of-order lines are ignored. On
+# clean data none of this ever triggers.
 import sys
 import json
 
@@ -39,6 +48,7 @@ FALLBACK_STEP = 200  # if no trade placed yet, take one small trade
 FALLBACK_SIZE = 20
 EXIT_STEP = 284     # force-exit any open position from here
 LAST_BUY_STEP = 280  # no new entries after this step
+JUMP = 1.5          # close >50% from last accepted close = bad print
 
 
 def value(qty, price):
@@ -75,6 +85,8 @@ class Bot:
         self.max_t = -1
         self.orders_placed = 0
         self.fb_done = False
+        self.last_t = {}        # asset -> t of last accepted bar
+        self.suspect = {}       # asset -> last rejected jump print
 
     def holdings(self):
         e = self.btc
@@ -97,6 +109,8 @@ class Bot:
             del self.pending[asset]
             return
         op = bar["open"]
+        if op <= 0:
+            return  # bogus open: never fill (or divide) at it
         if kind == "buy":
             spend = amt
             q = (spend * FEE_NUM // FEE_DEN) * P // op
@@ -176,6 +190,32 @@ class Bot:
                         return ("buy", pct)
         return None
 
+    def _advance_time(self, t):
+        if t > self.max_t:
+            self.max_t = t
+            self.step += 1
+
+    def _sane_close(self, asset, prev, cl):
+        """True if cl can be trusted as this asset's close. Rejects
+        non-positive prints and one-bar jumps beyond JUMP versus the
+        last accepted close, unless the jump confirms the previous
+        suspect print: a real regime change is then accepted from its
+        second bar, so it costs at most one bar of delay."""
+        if cl <= 0:
+            return False
+        if not prev:
+            return True
+        ratio = cl / prev
+        if 1.0 / JUMP <= ratio <= JUMP:
+            self.suspect[asset] = None
+            return True
+        sus = self.suspect.get(asset)
+        if sus and 0.85 <= cl / sus <= 1.0 / 0.85:
+            self.suspect[asset] = None
+            return True
+        self.suspect[asset] = cl
+        return False
+
     def on_line(self, line):
         """Process one input line, return the decision dict."""
         try:
@@ -189,11 +229,24 @@ class Bot:
         except Exception:
             return {"action": "hold"}
         bar = {"t": t, "open": op, "close": cl}
-        if t > self.max_t:
-            self.max_t = t
-            self.step += 1
+        if t <= self.last_t.get(asset, -1):
+            # duplicate or out-of-order line: this bar is already in
+            # the indicators; counting it again would double-weight it
+            # and could fill a pending order at its own candle's open
+            return {"action": "hold"}
+        self._advance_time(t)
+        prev = self.latest_close[asset]
+        if not self._sane_close(asset, prev, cl):
+            # Bad print: indicators, marks and history stay untouched
+            # and no decision is taken on it, but a pending order still
+            # settles at a sane open, exactly as the grader fills it.
+            if op > 0 and (not prev or 1.0 / JUMP <= op / prev <= JUMP):
+                self.apply_fill(asset, bar)
+            return {"action": "hold"}
+        self.last_t[asset] = t
         self.latest_close[asset] = cl
-        self.apply_fill(asset, bar)
+        if op > 0:
+            self.apply_fill(asset, bar)
         try:
             act = self.decide(asset, bar)
         except Exception:
